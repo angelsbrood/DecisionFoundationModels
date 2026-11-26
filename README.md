@@ -52,6 +52,10 @@ and visionOS 27+; no dependencies. It uses only the framework's public
 `LanguageModel` and `LanguageModelExecutor` protocols, and holds
 `SystemOneLanguageModel`, the decision types, and `CascadeLanguageModel`.
 
+```swift
+.package(url: "https://github.com/angelsbrood/decisionfoundationmodels", from: "0.1.0"),
+```
+
 ## How a decision maps onto Foundation Models
 
 | Foundation Models | System One |
@@ -59,7 +63,7 @@ and visionOS 27+; no dependencies. It uses only the framework's public
 | The `@Generable` type you ask for | The questions: one per decision property, keyed by its path (`company.studio`) |
 | A property's `@Guide` description | That question's instructions |
 | The prompt | The state, the thing being decided about. Text stays text, a `Generable` value becomes its JSON object with its fields named, and a prompt of several parts becomes an array |
-| The session's instructions | A frame for every question, put before each one's instructions |
+| The session's instructions | A frame for every question, put before each one's instructions; or part of the state, read once (see below) |
 | An `Outcome` enum's cases and criteria | A choice's options, or a score's levels |
 | A `Proposition`'s `whenTrue` and `whenFalse` | A noul's criteria |
 | The answers | The content of the response, in the shape of your type |
@@ -69,8 +73,19 @@ responses aren't part of the state, so one session can screen a thousand
 listings without carrying the first into the last. To decide about a
 conversation, put the conversation in the prompt.
 
-Instructions are repeated in every question. Keep long material, like a
-description of who you're screening for, in the prompt, where it's read once.
+Instructions are repeated in every question, which suits a sentence or two.
+Long material, like a description of who you're screening for, belongs in the
+state, where it's read once. Put it in the prompt, or have the model place the
+instructions there:
+
+```swift
+let model = SystemOneLanguageModel(
+    name: "clef-oQ4e", url: server, apiKey: apiKey, server: .omlx,
+    instructionsPlacement: .state(key: "candidate", promptKey: "listing")
+)
+// The state is {"candidate": <the instructions>, "listing": <the prompt>}.
+// A Generable prompt's own fields go beside "candidate".
+```
 
 ## The decision types
 
@@ -187,8 +202,8 @@ types.
 
 A decision model answers at once. A reasoning model thinks first, and takes
 far longer. `CascadeLanguageModel` puts the two together: the intuition
-answers, and the deliberation model answers the same type only when the
-intuition's answer calls for it.
+answers, and the deliberation model is asked only when the intuition's answer
+calls for it.
 
 ```swift
 let cascade = CascadeLanguageModel(
@@ -202,6 +217,60 @@ let session = LanguageModelSession(model: cascade, instructions: brief)
 let screening = try await session.respond(to: listing, generating: Screening.self).content
 ```
 
+### In the intuition's place, or a part of its own
+
+As above, the deliberation model answers the same type, and its answer is the
+response. That suits a larger model of the same kind, like `clef-oQ4e` after
+`clef-flash-oQ4e`.
+
+When the second model should say something the first can't, name the type it
+answers with `deliberating:`, and give the response type an optional property
+of that type. The intuition answers the rest of the type, the deliberation
+model answers only that property, and the response holds both. A decision
+model's probabilities stay what they were, beside a reasoning model's
+decision and the sentence that explains it:
+
+```swift
+@Generable enum Call { case apply, pass, unsure }
+
+@Generable struct SecondOpinion {
+    @Guide(description: "One or two sentences naming the deciding factor.")
+    var assessment: String
+    var decision: Call
+}
+
+@Generable struct Screening {
+    @Guide(description: "Should she apply for the job in `listing`?")
+    var apply: Probability
+    @Guide(description: "Is it the kind of work she wants?")
+    var field: Probability
+    @Guide(description: "A second look, when the first isn't clear.")
+    var secondOpinion: SecondOpinion?
+}
+
+let cascade = CascadeLanguageModel(
+    intuition: clef, instructions: Instructions(brief),
+    deliberation: inkling, instructions: Instructions(candidate),
+    deliberating: SecondOpinion.self,
+    escalating: .when(Screening.self) { (0.1..<0.4).contains($0.apply.value) }
+)
+```
+
+The property's guide frames the question for the deliberation model. For a
+schema built at run time, name the part as its `DynamicGenerationSchema` is
+named: `deliberating: "SecondOpinion"`.
+
+### Instructions for each model
+
+Each model can have instructions of its own, read in place of the
+conversation's. The two models are often best told different things: a
+decision model reads its whole input on every request, so it wants a short
+brief, which `instructionsPlacement: .state(…)` puts in the state; a chat model
+caches the start of its requests, so it can read everything. Without their own,
+both read the conversation's.
+
+### When to escalate
+
 An `Escalation` says when to ask the deliberation model:
 
 - **`.unsure(below: 0.7)`**, the default, escalates when the likeliest answer
@@ -213,10 +282,66 @@ An `Escalation` says when to ask the deliberation model:
 - **`.when { content in … }`** decides from the generated content, for schemas
   built at run time, or text.
 - **`.always`** asks both, to compare them.
+- **`a || b`** and **`a && b`** combine rules.
+- **`rule.sampled(0.1)`** escalates a fixed tenth of what `rule` escalates:
+  the same tenth every time, drawn by a stable hash of a key you pass with the
+  request, so raising the rate only adds to the sample. It's how to audit what
+  the intuition turns down:
 
-The response is the answering model's, with its reasoning. Its metadata says
-whether the cascade escalated, and when it did, keeps what the intuition
-answered and its metadata:
+```swift
+let uncertain = Escalation.when(Screening.self) { (0.1..<0.4).contains($0.apply.value) }
+let screenedOut = Escalation.when(Screening.self) { $0.apply < 0.1 }
+let rule = uncertain || screenedOut.sampled(0.1)
+
+let response = try await session.respond(
+    to: listing, generating: Screening.self,
+    metadata: [Escalation.RequestKey.sampleKey: "audit:\(listingID)"]
+)
+```
+
+Without a key, the prompt's text is drawn. The hash is 64-bit FNV-1a, finished
+with MurmurHash3's `fmix64`, and its top 53 bits are the draw, so the same
+sample can be drawn anywhere.
+
+A rule is a pure function of an answer, and `escalates(_:)` applies it to one
+you kept. Keep the intuition's answers, and where each one goes can be worked
+out again after a threshold moves, without asking a model anything. A decision
+model's answers, kept as the server sent them (its response's
+`MetadataKey.answers`), become content again with
+`SystemOneLanguageModel.content(of:answers:)`.
+
+### Deferring and resuming
+
+A request can ask for the intuition alone, and a later one can take its
+answer back and ask only the deliberation model. Over a batch, that keeps each
+model busy, and loaded, for its whole turn, instead of the two trading places:
+
+```swift
+// Every listing, from the intuition.
+let first = try await session.respond(
+    to: listing, generating: Screening.self,
+    metadata: [Escalation.RequestKey.deferring: true]
+)
+// The response's metadata says whether the rule escalated it:
+// Escalation.MetadataKey.deferred.
+
+// Later, the ones it escalated, from the deliberation model.
+let second = try await session.respond(
+    to: listing, generating: Screening.self,
+    metadata: [Escalation.RequestKey.intuition: first.rawContent]
+)
+```
+
+Resuming applies the rule again, so a kept answer the rule no longer escalates
+comes back as it was, without a model being asked.
+
+### What comes back
+
+The response's metadata says whether the cascade escalated
+(`Escalation.MetadataKey.escalated`). The response's own metadata is the
+metadata of the model whose answer the response is, and the other model's is
+kept beside it. When the deliberation model answered in the intuition's place,
+the intuition's answer is kept too:
 
 ```swift
 if case .response(let response)? = session.transcript.last,
@@ -226,17 +351,17 @@ if case .response(let response)? = session.transcript.last,
 ```
 
 The response's usage counts every token both models read or wrote. The
-intuition's answer arrives whole, once the cascade knows it's the one to keep;
-the deliberation model's streams as it's written. A session shows a model's
-reasoning together with the answer it led to, not as it's thought, so a long
-think shows as a wait.
+intuition's answer arrives whole, once the cascade knows it's kept; the
+deliberation model's streams as it's written, into the response. A session
+shows a model's reasoning together with the answer it led to, not as it's
+thought, so a long think shows as a wait.
 
-Either side can be any `LanguageModel` that answers the type: two decision
+Either side can be any `LanguageModel` that answers its type: two decision
 models, a small one before a large one, or two generative models writing text.
 Both see the whole conversation. Neither can call tools, and an error from
 either is the cascade's: it doesn't answer with the other model instead.
 
-The cascade above uses
+The cascades above use
 [OMLXFoundationModels](https://github.com/angelsbrood/OMLXFoundationModels)
 for the reasoning model; this package doesn't depend on it. Its
 `.afterReasoning` lets a reasoning model think before it answers a type.

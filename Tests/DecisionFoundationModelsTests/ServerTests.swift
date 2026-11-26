@@ -162,6 +162,21 @@ import Testing
     #expect(screening.company.studio > 0.99)
   }
 
+  @Test func `kept answers make the response again`() async throws {
+    MockServer.reset(.init(body: screeningAnswers))
+    let session = LanguageModelSession(model: makeModel())
+    let response = try await session.respond(to: "A listing", generating: Screening.self)
+    let entry = try #require(session.transcript.compactMap(\.response).last)
+    let answers = try #require(entry.metadata[SystemOneLanguageModel.MetadataKey.answers])
+
+    let content = try SystemOneLanguageModel.content(of: Screening.generationSchema, answers: answers)
+    let again = try Screening(content)
+    #expect(again.apply == response.content.apply)
+    #expect(again.discipline == response.content.discipline)
+    #expect(again.fit == response.content.fit)
+    #expect(again.company.studio == response.content.company.studio)
+  }
+
   @Test func `a response records the questions, the answers and the tokens`() async throws {
     MockServer.reset(.init(body: screeningAnswers))
     let session = LanguageModelSession(model: makeModel())

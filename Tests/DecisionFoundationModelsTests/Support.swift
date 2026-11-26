@@ -162,6 +162,7 @@ func makeModel(
   url: String = "https://systemone.test/v1",
   apiKey: String? = "test-key",
   server: SystemOneLanguageModel.Server = .standard,
+  instructionsPlacement: SystemOneLanguageModel.InstructionsPlacement = .questions,
   headers: [String: String] = [:]
 ) -> SystemOneLanguageModel {
   let configuration = URLSessionConfiguration.ephemeral
@@ -171,6 +172,7 @@ func makeModel(
     url: URL(string: url)!,
     apiKey: apiKey,
     server: server,
+    instructionsPlacement: instructionsPlacement,
     additionalHeaders: headers,
     urlSessionConfiguration: configuration
   )
@@ -231,15 +233,30 @@ struct ScriptedModel: LanguageModel {
       : LanguageModelCapabilities([.guidedGeneration, .reasoning])
   }
 
-  /// What each script was last asked, by the text it writes: the latest
-  /// prompt, as text.
-  static let prompts = Mutex<[String: String]>([:])
+  /// What a script was asked.
+  struct Asked: Sendable {
+    /// The latest prompt, as text.
+    var prompt: String
+    /// The instructions, as text.
+    var instructions: String?
+    /// The schema's title and description, when there's a schema.
+    var schema: String?
+    var schemaDescription: String?
+    /// The request's metadata keys.
+    var metadataKeys: [String]
+  }
+
+  /// What each script was last asked, by the text it writes.
+  static let asked = Mutex<[String: Asked]>([:])
 
   /// What this model was last asked.
-  var lastPrompt: String? {
+  var lastAsked: Asked? {
     let key = executorConfiguration.key
-    return Self.prompts.withLock { $0[key] }
+    return Self.asked.withLock { $0[key] }
   }
+
+  /// The latest prompt this model was asked, as text.
+  var lastPrompt: String? { lastAsked?.prompt }
 
   struct Executor: LanguageModelExecutor {
     typealias Model = ScriptedModel
@@ -254,15 +271,32 @@ struct ScriptedModel: LanguageModel {
       model: ScriptedModel,
       streamingInto channel: LanguageModelExecutorGenerationChannel
     ) async throws {
-      if case .prompt(let prompt)? = request.transcript.last(where: { if case .prompt = $0 { true } else { false } }) {
-        let text = prompt.segments.map { segment in
+      func text(of segments: [Transcript.Segment]) -> String {
+        segments.map { segment in
           switch segment {
           case .text(let text): text.content
           case .structure(let structure): structure.content.jsonString
           default: "(attachment)"
           }
         }.joined(separator: "\n")
-        ScriptedModel.prompts.withLock { $0[configuration.key] = text }
+      }
+      if case .prompt(let prompt)? = request.transcript.last(where: { if case .prompt = $0 { true } else { false } }) {
+        var instructions: String?
+        if case .instructions(let entry)? = request.transcript.first(where: {
+          if case .instructions = $0 { true } else { false }
+        }) {
+          instructions = text(of: entry.segments)
+        }
+        var title: String?
+        var description: String?
+        if let schema = request.schema, let json = try? JSON(parsing: JSONEncoder().encode(schema)) {
+          title = json["title"]?.string
+          description = json["description"]?.string
+        }
+        let asked = Asked(
+          prompt: text(of: prompt.segments), instructions: instructions, schema: title,
+          schemaDescription: description, metadataKeys: request.metadata.keys.sorted())
+        ScriptedModel.asked.withLock { $0[configuration.key] = asked }
       }
       let reasoningID = UUID().uuidString
       for piece in configuration.reasoning {

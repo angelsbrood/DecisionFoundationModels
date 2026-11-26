@@ -79,6 +79,55 @@ struct EscalationTests {
     }
   }
 
+  @Test func `a kept answer can be judged again`() throws {
+    #expect(try Escalation.unsure().escalates(screening(apply: 0.5)))
+    #expect(try !Escalation.unsure().escalates(screening()))
+  }
+
+  @Test func `rules combine`() throws {
+    let low = Escalation.when(Screening.self) { $0.apply < 0.5 }
+    let unclear = Escalation.when(Screening.self) { $0.discipline[$0.discipline.value] < 0.7 }
+    let muddled = [Discipline.brand: 0.6, .product: 0.3, .strategy: 0.1]
+
+    #expect(try (low || unclear).escalates(screening(apply: 0.4)))
+    #expect(try !(low && unclear).escalates(screening(apply: 0.4)))
+    #expect(try (low && unclear).escalates(screening(apply: 0.4, discipline: muddled)))
+    #expect(try !(low || unclear).escalates(screening()))
+  }
+
+  @Test func `combinations compare as their rules`() {
+    let narrow = Escalation.unsure(below: 0.6)
+    let wide = Escalation.unsure(below: 0.9)
+    #expect(((narrow || .always) || wide) == (narrow || (.always || wide)))
+    #expect((narrow || wide) != (wide || narrow))
+    #expect((narrow || wide) != (narrow && wide))
+    #expect(narrow.sampled(0.1) == Escalation.unsure(below: 0.6).sampled(0.1))
+    #expect(narrow.sampled(0.1) != narrow.sampled(0.2))
+  }
+
+  @Test func `a sample is the same every time, and grows with its rate`() throws {
+    let keys = (0..<2000).map { "listing-\($0)" }
+    func drawn(_ rate: Double) throws -> Set<String> {
+      Set(try keys.filter { try Escalation.always.sampled(rate).escalates(GeneratedContent("x"), sampleKey: $0) })
+    }
+    let tenth = try drawn(0.1)
+    #expect(try drawn(0.1) == tenth)
+    #expect(tenth.isSubset(of: try drawn(0.2)))
+    #expect((150...250).contains(tenth.count))
+  }
+
+  /// Computed separately, with the hash Sift draws its audits by.
+  @Test(arguments: [
+    ("audit:greenhouse:landor:8303534", 0.42890106876634915),
+    ("audit:lever:figma:a1b2", 0.07030195769087122),
+    ("audit:ashby:linear:42", 0.6264846152399551),
+    ("A listing", 0.3224067646299651),
+    ("", 0.93676944839044),
+  ])
+  func `samples are drawn as Sift draws them`(key: String, draw: Double) {
+    #expect(Escalation.draw(key) == draw)
+  }
+
   @Test func `rules compare as their values`() {
     #expect(Escalation.unsure() == .unsure(below: 0.7))
     #expect(Escalation.unsure(below: 0.6) != .unsure())

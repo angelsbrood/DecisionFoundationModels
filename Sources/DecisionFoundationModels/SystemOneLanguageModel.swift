@@ -14,7 +14,8 @@ public import FoundationModels
 ///   is the question. `Bool` and string-enum properties work too, and get
 ///   the likelier answer.
 /// - The prompt is the state: the thing being decided about.
-/// - The session's instructions frame every question.
+/// - The session's instructions frame every question, or join the state to
+///   be read once (see ``InstructionsPlacement``).
 ///
 /// ```swift
 /// let model = SystemOneLanguageModel(
@@ -43,6 +44,9 @@ public struct SystemOneLanguageModel: Sendable, LanguageModel {
   /// What the server supports beyond the System One API.
   public var server: Server
 
+  /// Where the session's instructions go in each request.
+  public var instructionsPlacement: InstructionsPlacement
+
   /// Headers added to every request, on top of the defaults.
   public var additionalHeaders: [String: String]
 
@@ -58,6 +62,8 @@ public struct SystemOneLanguageModel: Sendable, LanguageModel {
   ///   - apiKey: An API key, sent as a bearer token.
   ///   - server: What the server supports beyond the System One API.
   ///     Defaults to ``Server/standard``.
+  ///   - instructionsPlacement: Where the session's instructions go.
+  ///     Defaults to ``InstructionsPlacement/questions``.
   ///   - additionalHeaders: Headers to merge on top of the defaults. An
   ///     `Authorization` header here wins over `apiKey`.
   ///   - urlSessionConfiguration: Configures the `URLSession` that sends
@@ -67,12 +73,14 @@ public struct SystemOneLanguageModel: Sendable, LanguageModel {
     url: URL,
     apiKey: String? = nil,
     server: Server = .standard,
+    instructionsPlacement: InstructionsPlacement = .questions,
     additionalHeaders: [String: String] = [:],
     urlSessionConfiguration: URLSessionConfiguration? = nil
   ) {
     self.name = name
     self.url = url
     self.server = server
+    self.instructionsPlacement = instructionsPlacement
     var headers = additionalHeaders
     if let apiKey, !apiKey.isEmpty, headers["Authorization"] == nil {
       headers["Authorization"] = "Bearer \(apiKey)"
@@ -93,6 +101,7 @@ public struct SystemOneLanguageModel: Sendable, LanguageModel {
       endpoint: Self.endpoint(for: url),
       headers: additionalHeaders,
       server: server,
+      instructionsPlacement: instructionsPlacement,
       urlSession: urlSession
     )
   }
@@ -131,6 +140,54 @@ extension SystemOneLanguageModel {
   }
 }
 
+// MARK: - Instructions
+
+extension SystemOneLanguageModel {
+  /// Where a session's instructions go in each request.
+  ///
+  /// A System One request has a state and questions, and nothing else to hold
+  /// instructions. Put before every question, they're read once per question,
+  /// which suits a sentence or two. Long material, like a description of who
+  /// you're screening for, belongs in the state, where it's read once:
+  ///
+  /// ```swift
+  /// let model = SystemOneLanguageModel(
+  ///     name: "clef-oQ4e", url: server, apiKey: apiKey, server: .omlx,
+  ///     instructionsPlacement: .state(key: "candidate", promptKey: "listing")
+  /// )
+  /// // The state is {"candidate": <the instructions>, "listing": <the prompt>}.
+  /// ```
+  public enum InstructionsPlacement: Hashable, Sendable {
+    /// Before each question's own instructions, as its frame.
+    case questions
+
+    /// Once, in the state, under `key`. A `Generable` prompt's fields go
+    /// beside the instructions; any other prompt goes beside them under
+    /// `promptKey`. Without instructions, the state is the prompt alone.
+    case state(key: String, promptKey: String = "prompt")
+
+    /// The frame for each question and the state, given the instructions
+    /// and the prompt's state.
+    func place(_ instructions: String?, in state: JSON) throws -> (frame: String?, state: JSON) {
+      guard case .state(let key, let promptKey) = self else { return (instructions, state) }
+      guard let instructions else { return (nil, state) }
+      let placed = (key: key, value: JSON.string(instructions))
+      if case .object(let members) = state {
+        guard !members.contains(where: { $0.key == key }) else {
+          throw RequestError.invalidRequest(
+            "The prompt already has a “\(key)” field, where the instructions go.")
+        }
+        return (nil, .object([placed] + members))
+      }
+      guard promptKey != key else {
+        throw RequestError.invalidRequest(
+          "The instructions and the prompt can't both go under “\(key)”.")
+      }
+      return (nil, .object([placed, (key: promptKey, value: state)]))
+    }
+  }
+}
+
 // MARK: - Metadata
 
 extension SystemOneLanguageModel {
@@ -154,6 +211,25 @@ extension SystemOneLanguageModel {
     /// `confidence`. Servers compute confidence differently, so the decision
     /// types leave it out; read it here to see a server's own.
     public static let answers = "systemone.answers"
+  }
+}
+
+// MARK: - Answers kept
+
+extension SystemOneLanguageModel {
+  /// The content a response to `schema` holds, written from the answers a
+  /// server sent for it, as a response's metadata keeps them under
+  /// ``MetadataKey/answers``.
+  ///
+  /// Keep a decision model's answers as the server sent them, and this
+  /// turns them back into the response: to apply an ``Escalation`` to them
+  /// again, or to resume a cascade from them.
+  ///
+  /// - Throws: ``RequestError/invalidAnswer(_:)`` when an answer is missing
+  ///   or doesn't fit its question, and ``RequestError/unsupportedSchema(_:)``
+  ///   when the schema asks for something a decision model can't answer.
+  public static func content(of schema: GenerationSchema, answers: GeneratedContent) throws -> GeneratedContent {
+    try DecisionPlan(schema).content(from: JSON(answers)).generatedContent
   }
 }
 
@@ -237,6 +313,7 @@ extension SystemOneLanguageModel {
       fileprivate let endpoint: URL
       fileprivate let headers: [String: String]
       fileprivate let server: Server
+      fileprivate let instructionsPlacement: InstructionsPlacement
       fileprivate let urlSession: URLSession
 
       public static func == (lhs: Configuration, rhs: Configuration) -> Bool {
@@ -244,6 +321,7 @@ extension SystemOneLanguageModel {
           && lhs.endpoint == rhs.endpoint
           && lhs.headers == rhs.headers
           && lhs.server == rhs.server
+          && lhs.instructionsPlacement == rhs.instructionsPlacement
       }
 
       public func hash(into hasher: inout Hasher) {
@@ -251,6 +329,7 @@ extension SystemOneLanguageModel {
         hasher.combine(endpoint)
         hasher.combine(headers)
         hasher.combine(server)
+        hasher.combine(instructionsPlacement)
       }
     }
 
@@ -276,10 +355,11 @@ extension SystemOneLanguageModel {
       let plan = try DecisionPlan(schema)
       let input = try DecisionInput(
         request.transcript, acceptsImages: configuration.server.acceptsImages)
-      let questions = try plan.questions(instructions: input.instructions)
+      let placed = try configuration.instructionsPlacement.place(input.instructions, in: input.state)
+      let questions = try plan.questions(instructions: placed.frame)
 
       let reply = try await client.decide(
-        body(state: input.state, questions: questions, images: input.images))
+        body(state: placed.state, questions: questions, images: input.images))
       let content = try plan.content(from: reply.answers)
       try Task.checkCancellation()
 

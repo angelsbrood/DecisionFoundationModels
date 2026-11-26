@@ -11,8 +11,9 @@ import ImageIO
 /// The latest prompt is the state, the thing being decided about. Text stays
 /// text; a `Generable` value becomes its JSON object, so its fields keep their
 /// names; a prompt of several segments becomes an array of them. The
-/// instructions frame every question. Earlier prompts and responses aren't
-/// read: each response is a decision about one state.
+/// instructions are read as text, for the model to place (see
+/// `SystemOneLanguageModel.InstructionsPlacement`). Earlier prompts and
+/// responses aren't read: each response is a decision about one state.
 struct DecisionInput: Sendable {
   /// The session's instructions, as text.
   var instructions: String?

@@ -32,22 +32,29 @@ struct LiveTests {
   /// `SYSTEMONE_TEST_INTUITION_MODEL`, by default `clef-flash-oQ4e`.
   let intuition: SystemOneLanguageModel
 
+  private let url: URL
+  private let apiKey: String?
+
   init() throws {
     let environment = ProcessInfo.processInfo.environment
-    let url = try #require(environment["SYSTEMONE_TEST_ENDPOINT"].flatMap(URL.init(string:)))
-    let isOMLX = environment["SYSTEMONE_TEST_SERVER"] != "standard"
-    let apiKey = environment["SYSTEMONE_TEST_API_KEY"]
-      ?? environment["SYSTEMONE_TEST_KEYCHAIN_SERVICE"].flatMap { Self.storedKey(service: $0, for: url) }
+    url = try #require(environment["SYSTEMONE_TEST_ENDPOINT"].flatMap(URL.init(string:)))
+    isOMLX = environment["SYSTEMONE_TEST_SERVER"] != "standard"
+    apiKey = environment["SYSTEMONE_TEST_API_KEY"]
+      ?? environment["SYSTEMONE_TEST_KEYCHAIN_SERVICE"].flatMap { [url] in Self.storedKey(service: $0, for: url) }
+    model = Self.model(environment["SYSTEMONE_TEST_MODEL"] ?? "clef-oQ4e", url: url, apiKey: apiKey, isOMLX: isOMLX)
+    intuition = Self.model(
+      environment["SYSTEMONE_TEST_INTUITION_MODEL"] ?? "clef-flash-oQ4e", url: url, apiKey: apiKey, isOMLX: isOMLX)
+  }
+
+  private static func model(
+    _ name: String, url: URL, apiKey: String?, isOMLX: Bool,
+    placement: SystemOneLanguageModel.InstructionsPlacement = .questions
+  ) -> SystemOneLanguageModel {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = 300
-    func model(_ name: String) -> SystemOneLanguageModel {
-      SystemOneLanguageModel(
-        name: name, url: url, apiKey: apiKey, server: isOMLX ? .omlx : .standard,
-        urlSessionConfiguration: configuration)
-    }
-    self.isOMLX = isOMLX
-    self.model = model(environment["SYSTEMONE_TEST_MODEL"] ?? "clef-oQ4e")
-    self.intuition = model(environment["SYSTEMONE_TEST_INTUITION_MODEL"] ?? "clef-flash-oQ4e")
+    return SystemOneLanguageModel(
+      name: name, url: url, apiKey: apiKey, server: isOMLX ? .omlx : .standard,
+      instructionsPlacement: placement, urlSessionConfiguration: configuration)
   }
 
   let listing = Listing(title: "Senior Brand Designer, remote (US)", company: "Landor")
@@ -146,6 +153,34 @@ struct LiveTests {
     )
   }
 
+  @Test func `a cascade's second model answers its own part`() async throws {
+    let brief = "Vanessa is a senior brand designer in Los Angeles, open to remote work."
+    let placement = SystemOneLanguageModel.InstructionsPlacement.state(key: "candidate", promptKey: "listing")
+    let cascade = CascadeLanguageModel(
+      intuition: Self.model(intuition.name, url: url, apiKey: apiKey, isOMLX: isOMLX, placement: placement),
+      instructions: Instructions(brief),
+      deliberation: Self.model(model.name, url: url, apiKey: apiKey, isOMLX: isOMLX, placement: placement),
+      instructions: Instructions(brief),
+      deliberating: SecondLook.self,
+      escalating: .always
+    )
+    let session = LanguageModelSession(model: cascade)
+    let looked = try await session.respond(generating: Looked.self) {
+      Listing(title: "Design Lead, Growth (hybrid, Austin)", company: "Figma")
+    }
+    let second = try #require(looked.content.secondLook)
+    let entry = try #require(session.transcript.compactMap(\.response).last)
+
+    #expect(try entry.metadata[SystemOneLanguageModel.MetadataKey.model]?.value(String.self) == intuition.name)
+    let deliberated = try #require(entry.metadata[Escalation.MetadataKey.deliberationMetadata])
+    #expect(try deliberated.value(String.self, forProperty: SystemOneLanguageModel.MetadataKey.model) == model.name)
+    report(
+      "cascade, a part each: \(intuition.name) said apply \(looked.content.apply.value);",
+      "\(model.name), on a closer reading, \(second.apply.value);",
+      "\(looked.usage.input.totalTokenCount) tokens in all"
+    )
+  }
+
   /// The key in the Keychain item for `url`'s `host:port`.
   private static func storedKey(service: String, for url: URL) -> String? {
     let host = url.host() ?? url.absoluteString
@@ -179,4 +214,17 @@ struct LiveTests {
       try? Data((line + "\n").utf8).write(to: file)
     }
   }
+}
+
+@Generable
+struct SecondLook {
+  @Guide(description: "On a closer reading, should she apply?")
+  var apply: Probability
+}
+
+@Generable
+struct Looked {
+  @Guide(description: "Should she apply?")
+  var apply: Probability
+  var secondLook: SecondLook?
 }
