@@ -2,6 +2,7 @@ import CoreGraphics
 @testable import DecisionFoundationModels
 import Foundation
 import FoundationModels
+import Synchronization
 import Testing
 
 // MARK: - A rubric for job listings
@@ -194,22 +195,51 @@ struct ScriptedModel: LanguageModel {
   struct Configuration: Hashable, Sendable {
     /// The text to write, in pieces.
     var chunks: [String]
+    /// Reasoning to write first, in pieces.
+    var reasoning: [String]
+    /// How long to wait before each piece, as a model thinking would.
+    var pacing: Duration?
+    /// A signature for the reasoning, as some providers give.
+    var signature: Data?
+
+    var key: String { (chunks + ["|"] + reasoning).joined() }
   }
 
   var executorConfiguration: Configuration
 
-  init(writing text: String, inPiecesOf size: Int? = nil) {
-    let size = size ?? max(text.count, 1)
-    var chunks: [String] = []
-    var rest = Substring(text)
-    while !rest.isEmpty {
-      chunks.append(String(rest.prefix(size)))
-      rest = rest.dropFirst(size)
+  init(
+    writing text: String, inPiecesOf size: Int? = nil, reasoning: String? = nil, signature: Data? = nil,
+    pacing: Duration? = nil
+  ) {
+    func pieces(_ text: String) -> [String] {
+      let size = size ?? max(text.count, 1)
+      var pieces: [String] = []
+      var rest = Substring(text)
+      while !rest.isEmpty {
+        pieces.append(String(rest.prefix(size)))
+        rest = rest.dropFirst(size)
+      }
+      return pieces
     }
-    executorConfiguration = Configuration(chunks: chunks)
+    executorConfiguration = Configuration(
+      chunks: pieces(text), reasoning: reasoning.map(pieces) ?? [], pacing: pacing, signature: signature)
   }
 
-  var capabilities: LanguageModelCapabilities { LanguageModelCapabilities([.guidedGeneration]) }
+  var capabilities: LanguageModelCapabilities {
+    executorConfiguration.reasoning.isEmpty
+      ? LanguageModelCapabilities([.guidedGeneration])
+      : LanguageModelCapabilities([.guidedGeneration, .reasoning])
+  }
+
+  /// What each script was last asked, by the text it writes: the latest
+  /// prompt, as text.
+  static let prompts = Mutex<[String: String]>([:])
+
+  /// What this model was last asked.
+  var lastPrompt: String? {
+    let key = executorConfiguration.key
+    return Self.prompts.withLock { $0[key] }
+  }
 
   struct Executor: LanguageModelExecutor {
     typealias Model = ScriptedModel
@@ -224,10 +254,37 @@ struct ScriptedModel: LanguageModel {
       model: ScriptedModel,
       streamingInto channel: LanguageModelExecutorGenerationChannel
     ) async throws {
+      if case .prompt(let prompt)? = request.transcript.last(where: { if case .prompt = $0 { true } else { false } }) {
+        let text = prompt.segments.map { segment in
+          switch segment {
+          case .text(let text): text.content
+          case .structure(let structure): structure.content.jsonString
+          default: "(attachment)"
+          }
+        }.joined(separator: "\n")
+        ScriptedModel.prompts.withLock { $0[configuration.key] = text }
+      }
+      let reasoningID = UUID().uuidString
+      for piece in configuration.reasoning {
+        if let pacing = configuration.pacing { try await Task.sleep(for: pacing) }
+        await channel.send(.reasoning(entryID: reasoningID, action: .appendText(piece, tokenCount: 1)))
+      }
+      if let signature = configuration.signature {
+        await channel.send(.reasoning(entryID: reasoningID, action: .updateSignature(signature, tokenCount: 0)))
+      }
       let entryID = UUID().uuidString
       for chunk in configuration.chunks {
+        if let pacing = configuration.pacing { try await Task.sleep(for: pacing) }
         await channel.send(.response(entryID: entryID, action: .appendText(chunk, tokenCount: 1)))
       }
+      await channel.send(
+        .response(
+          entryID: entryID,
+          action: .updateUsage(
+            input: .init(totalTokenCount: 100, cachedTokenCount: 0),
+            output: .init(totalTokenCount: 40, reasoningTokenCount: configuration.reasoning.isEmpty ? 0 : 25)
+          )))
+      await channel.send(.response(entryID: entryID, action: .updateMetadata(["scripted.model": "scripted"])))
     }
   }
 }
@@ -235,5 +292,9 @@ struct ScriptedModel: LanguageModel {
 extension Transcript.Entry {
   var response: Transcript.Response? {
     if case .response(let response) = self { response } else { nil }
+  }
+
+  var reasoningEntry: Transcript.Reasoning? {
+    if case .reasoning(let reasoning) = self { reasoning } else { nil }
   }
 }

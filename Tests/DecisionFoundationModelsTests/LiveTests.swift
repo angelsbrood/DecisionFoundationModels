@@ -28,21 +28,26 @@ import Testing
 struct LiveTests {
   let model: SystemOneLanguageModel
   let isOMLX: Bool
+  /// Another model on the same server, for the cascade's intuition:
+  /// `SYSTEMONE_TEST_INTUITION_MODEL`, by default `clef-flash-oQ4e`.
+  let intuition: SystemOneLanguageModel
 
   init() throws {
     let environment = ProcessInfo.processInfo.environment
     let url = try #require(environment["SYSTEMONE_TEST_ENDPOINT"].flatMap(URL.init(string:)))
-    isOMLX = environment["SYSTEMONE_TEST_SERVER"] != "standard"
+    let isOMLX = environment["SYSTEMONE_TEST_SERVER"] != "standard"
+    let apiKey = environment["SYSTEMONE_TEST_API_KEY"]
+      ?? environment["SYSTEMONE_TEST_KEYCHAIN_SERVICE"].flatMap { Self.storedKey(service: $0, for: url) }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = 300
-    model = SystemOneLanguageModel(
-      name: environment["SYSTEMONE_TEST_MODEL"] ?? "clef-oQ4e",
-      url: url,
-      apiKey: environment["SYSTEMONE_TEST_API_KEY"]
-        ?? environment["SYSTEMONE_TEST_KEYCHAIN_SERVICE"].flatMap { Self.storedKey(service: $0, for: url) },
-      server: isOMLX ? .omlx : .standard,
-      urlSessionConfiguration: configuration
-    )
+    func model(_ name: String) -> SystemOneLanguageModel {
+      SystemOneLanguageModel(
+        name: name, url: url, apiKey: apiKey, server: isOMLX ? .omlx : .standard,
+        urlSessionConfiguration: configuration)
+    }
+    self.isOMLX = isOMLX
+    self.model = model(environment["SYSTEMONE_TEST_MODEL"] ?? "clef-oQ4e")
+    self.intuition = model(environment["SYSTEMONE_TEST_INTUITION_MODEL"] ?? "clef-flash-oQ4e")
   }
 
   let listing = Listing(title: "Senior Brand Designer, remote (US)", company: "Landor")
@@ -103,6 +108,42 @@ struct LiveTests {
     }
     #expect(exceeded.tokenCount > exceeded.contextSize)
     report("\(exceeded.tokenCount) tokens; the limit is \(exceeded.contextSize)")
+  }
+
+  @Test func `a cascade asks the larger model when the smaller one isn't sure`() async throws {
+    let instructions = "Vanessa is a senior brand designer in Los Angeles, open to remote work."
+    // A listing that could go either way.
+    let unclear = Listing(title: "Design Lead, Growth (hybrid, Austin)", company: "Figma")
+
+    let always = LanguageModelSession(
+      model: CascadeLanguageModel(intuition: intuition, deliberation: model, escalating: .always),
+      instructions: instructions)
+    let response = try await always.respond(generating: Screening.self) { unclear }
+    let entry = try #require(always.transcript.compactMap(\.response).last)
+    let first = try Screening(try #require(entry.metadata[Escalation.MetadataKey.intuition]))
+    let intuitionMetadata = try #require(entry.metadata[Escalation.MetadataKey.intuitionMetadata])
+
+    #expect(try entry.metadata[Escalation.MetadataKey.escalated]?.value(Bool.self) == true)
+    #expect(try entry.metadata[SystemOneLanguageModel.MetadataKey.model]?.value(String.self) == model.name)
+    #expect(
+      try intuitionMetadata.value(String.self, forProperty: SystemOneLanguageModel.MetadataKey.model)
+        == intuition.name)
+    report(
+      "cascade, always: \(intuition.name) said apply \(first.apply.value), \(first.discipline.value)",
+      "\(first.discipline[first.discipline.value]); \(model.name) said apply \(response.content.apply.value),",
+      "\(response.content.discipline.value) \(response.content.discipline[response.content.discipline.value]);",
+      "\(response.usage.input.totalTokenCount) tokens in all"
+    )
+
+    let unsure = LanguageModelSession(
+      model: CascadeLanguageModel(intuition: intuition, deliberation: model), instructions: instructions)
+    let screened = try await unsure.respond(generating: Screening.self) { unclear }
+    let escalated = try unsure.transcript.compactMap(\.response).last?
+      .metadata[Escalation.MetadataKey.escalated]?.value(Bool.self)
+    report(
+      "cascade, unsure below 0.7: escalated \(escalated.map(String.init) ?? "?"),",
+      "apply \(screened.content.apply.value), \(screened.usage.input.totalTokenCount) tokens"
+    )
   }
 
   /// The key in the Keychain item for `url`'s `host:port`.

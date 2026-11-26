@@ -53,14 +53,17 @@ struct DecisionPlan: Sendable {
 
   /// Reads `schema`.
   ///
+  /// - Parameter skippingOthers: Whether to pass over what a decision model
+  ///   can't write, to find the decisions in a schema a generative model
+  ///   answers. Otherwise it's an error.
   /// - Throws: ``SystemOneLanguageModel/RequestError/unsupportedSchema(_:)``
   ///   naming the first property a decision model can't write.
-  init(_ schema: GenerationSchema) throws {
+  init(_ schema: GenerationSchema, skippingOthers: Bool = false) throws {
     let root = try JSON(parsing: JSONEncoder().encode(schema))
-    var reader = Reader(definitions: root["$defs"] ?? .object([]))
+    var reader = Reader(definitions: root["$defs"] ?? .object([]), skipsOthers: skippingOthers)
     shape = try reader.visit(root, path: [], framing: [])
     decisions = reader.decisions
-    guard !decisions.isEmpty else {
+    guard !decisions.isEmpty || skippingOthers else {
       throw SystemOneLanguageModel.RequestError.unsupportedSchema(
         "The schema has nothing for a decision model to decide.")
     }
@@ -73,9 +76,18 @@ struct DecisionPlan: Sendable {
 
   private struct Reader {
     let definitions: JSON
+    let skipsOthers: Bool
     var decisions: [Decision] = []
 
     mutating func visit(_ raw: JSON, path: [String], framing: [String]) throws -> Shape {
+      do {
+        return try read(raw, path: path, framing: framing)
+      } catch SystemOneLanguageModel.RequestError.unsupportedSchema(_) where skipsOthers {
+        return .object([])
+      }
+    }
+
+    private mutating func read(_ raw: JSON, path: [String], framing: [String]) throws -> Shape {
       let (node, guide) = try resolve(raw, at: path)
       let description = node["description"]?.string
       let types = Self.types(of: node)

@@ -40,13 +40,17 @@ let triage = try await session.respond(to: ticket, generating: Triage.self).cont
 if triage.refund > 0.8, triage.team.value == .billing { … }
 ```
 
+When a decision isn't clear, a `CascadeLanguageModel` hands it to a model that
+thinks it through.
+
 Built at Moon.
 
 ## The package
 
 Swift package at the repo root; product `DecisionFoundationModels`; iOS, macOS
 and visionOS 27+; no dependencies. It uses only the framework's public
-`LanguageModel` and `LanguageModelExecutor` protocols.
+`LanguageModel` and `LanguageModelExecutor` protocols, and holds
+`SystemOneLanguageModel`, the decision types, and `CascadeLanguageModel`.
 
 ## How a decision maps onto Foundation Models
 
@@ -179,6 +183,65 @@ let apply = try content.value(Probability.self, forProperty: "apply")
 `.choice(named:options:)` and `.score(named:levels:)` do the same for the other
 types.
 
+## Cascades
+
+A decision model answers at once. A reasoning model thinks first, and takes
+far longer. `CascadeLanguageModel` puts the two together: the intuition
+answers, and the deliberation model answers the same type only when the
+intuition's answer calls for it.
+
+```swift
+let cascade = CascadeLanguageModel(
+    intuition: SystemOneLanguageModel(name: "clef-oQ4e", url: server, apiKey: apiKey, server: .omlx),
+    deliberation: OMLXLanguageModel(
+        name: "Inkling-2-Mini-oQ4e-mtp", url: server, apiKey: apiKey,
+        structuredOutput: .afterReasoning
+    )
+)
+let session = LanguageModelSession(model: cascade, instructions: brief)
+let screening = try await session.respond(to: listing, generating: Screening.self).content
+```
+
+An `Escalation` says when to ask the deliberation model:
+
+- **`.unsure(below: 0.7)`**, the default, escalates when the likeliest answer
+  to any `Probability`, `Choice` or `Score` has a probability below the
+  threshold, so a yes-or-no between 0.3 and 0.7 goes on. `Bool` and enum
+  properties carry no probability, and don't count. 0.7 is a place to start;
+  tune it against answers you've checked.
+- **`.when(Screening.self) { … }`** decides from the answer, typed.
+- **`.when { content in … }`** decides from the generated content, for schemas
+  built at run time, or text.
+- **`.always`** asks both, to compare them.
+
+The response is the answering model's, with its reasoning. Its metadata says
+whether the cascade escalated, and when it did, keeps what the intuition
+answered and its metadata:
+
+```swift
+if case .response(let response)? = session.transcript.last,
+   let intuition = response.metadata[Escalation.MetadataKey.intuition] {
+    let first = try Screening(intuition)
+}
+```
+
+The response's usage counts every token both models read or wrote. The
+intuition's answer arrives whole, once the cascade knows it's the one to keep;
+the deliberation model's streams as it's written. A session shows a model's
+reasoning together with the answer it led to, not as it's thought, so a long
+think shows as a wait.
+
+Either side can be any `LanguageModel` that answers the type: two decision
+models, a small one before a large one, or two generative models writing text.
+Both see the whole conversation. Neither can call tools, and an error from
+either is the cascade's: it doesn't answer with the other model instead.
+
+The cascade above uses
+[OMLXFoundationModels](https://github.com/angelsbrood/OMLXFoundationModels)
+for the reasoning model; this package doesn't depend on it. Its
+`.afterReasoning` lets a reasoning model think before it answers a type.
+Under a grammar, Inkling 2 doesn't think at all.
+
 ## Keys
 
 An API key passed to `SystemOneLanguageModel` is for development against your
@@ -190,7 +253,7 @@ shouldn't hold a key at all; route its requests through a backend of your own.
 
 Open `Package.swift` in Xcode and choose Product › Test, or run `swift test`.
 The tests run against a mock server, plus a scripted generative model for the
-types' other half. Live tests run against a real server when
+types' other half and for cascades. Live tests run against a real server when
 `SYSTEMONE_TEST_ENDPOINT` is set:
 
 ```
@@ -198,7 +261,8 @@ SYSTEMONE_TEST_ENDPOINT=http://127.0.0.1:8000/v1 SYSTEMONE_TEST_API_KEY=<key> sw
 ```
 
 `SYSTEMONE_TEST_MODEL` defaults to `clef-oQ4e`, and `SYSTEMONE_TEST_SERVER` to
-`omlx`. To keep the key out of your scheme, set
+`omlx`. The live cascade asks `SYSTEMONE_TEST_INTUITION_MODEL`, by default
+`clef-flash-oQ4e`, before the test model. To keep the key out of your scheme, set
 `SYSTEMONE_TEST_KEYCHAIN_SERVICE` to a Keychain item's service instead; its
 account is the endpoint's `host:port`.
 
